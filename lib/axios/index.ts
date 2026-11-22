@@ -51,57 +51,20 @@ async function getOrCreateSession(): Promise<string> {
     }
 }
 
+// A FlareSolverr session is a single browser tab: concurrent requests on it
+// navigate the same tab and return each other's pages. Run them one at a time.
+let sessionQueue: Promise<unknown> = Promise.resolve();
+
+function inSessionQueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = sessionQueue.then(task, task);
+    sessionQueue = run.catch(() => undefined);
+    return run;
+}
+
 export default async function get(url: string): Promise<string> {
     // If FlareSolverr is configured, use it and skip robots.txt
     if (FLARESOLVERR_URL) {
-        const session = await getOrCreateSession();
-        axiosLogger.debug(`Using FlareSolverr session ${session} for ${url}`);
-
-        const response = await instance.post(FLARESOLVERR_URL, {
-            cmd: "request.get",
-            url: url,
-            session: session,
-            maxTimeout: 60000,
-        });
-
-        // If session expired or invalid, recreate it and retry
-        if (response.data?.status === "error" && response.data.message?.includes("session")) {
-            axiosLogger.debug("Session expired, recreating...");
-            flaresolverrSession = null;
-            const newSession = await getOrCreateSession();
-
-            const retryResponse = await instance.post(FLARESOLVERR_URL, {
-                cmd: "request.get",
-                url: url,
-                session: newSession,
-                maxTimeout: 60000,
-            });
-
-            if (retryResponse.data?.status === "error") {
-                axiosLogger.error(
-                    `FlareSolverr error for ${url}: ${retryResponse.data.message}`
-                );
-                throw new Error(`FlareSolverr error: ${retryResponse.data.message}`);
-            }
-
-            return retryResponse.data.solution.response;
-        }
-
-        if (response.data?.status === "error") {
-            axiosLogger.error(
-                `FlareSolverr error for ${url}: ${response.data.message}`
-            );
-            throw new Error(`FlareSolverr error: ${response.data.message}`);
-        }
-
-        if (!response.data?.solution?.response) {
-            axiosLogger.error(
-                `FlareSolverr returned invalid response for ${url}`
-            );
-            throw new Error("FlareSolverr returned invalid response");
-        }
-
-        return response.data.solution.response;
+        return inSessionQueue(() => getViaFlareSolverr(url));
     }
 
     // Standard path with robots.txt checking
@@ -118,4 +81,55 @@ export default async function get(url: string): Promise<string> {
 
     const response = await instance.get(url);
     return response.data;
+}
+
+async function getViaFlareSolverr(url: string): Promise<string> {
+    const session = await getOrCreateSession();
+    axiosLogger.debug(`Using FlareSolverr session ${session} for ${url}`);
+
+    const response = await instance.post(FLARESOLVERR_URL!, {
+        cmd: "request.get",
+        url: url,
+        session: session,
+        maxTimeout: 60000,
+    });
+
+    // If session expired or invalid, recreate it and retry
+    if (response.data?.status === "error" && response.data.message?.includes("session")) {
+        axiosLogger.debug("Session expired, recreating...");
+        flaresolverrSession = null;
+        const newSession = await getOrCreateSession();
+
+        const retryResponse = await instance.post(FLARESOLVERR_URL!, {
+            cmd: "request.get",
+            url: url,
+            session: newSession,
+            maxTimeout: 60000,
+        });
+
+        if (retryResponse.data?.status === "error") {
+            axiosLogger.error(
+                `FlareSolverr error for ${url}: ${retryResponse.data.message}`
+            );
+            throw new Error(`FlareSolverr error: ${retryResponse.data.message}`);
+        }
+
+        return retryResponse.data.solution.response;
+    }
+
+    if (response.data?.status === "error") {
+        axiosLogger.error(
+            `FlareSolverr error for ${url}: ${response.data.message}`
+        );
+        throw new Error(`FlareSolverr error: ${response.data.message}`);
+    }
+
+    if (!response.data?.solution?.response) {
+        axiosLogger.error(
+            `FlareSolverr returned invalid response for ${url}`
+        );
+        throw new Error("FlareSolverr returned invalid response");
+    }
+
+    return response.data.solution.response;
 }
